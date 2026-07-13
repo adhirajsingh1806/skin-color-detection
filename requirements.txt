@@ -1,0 +1,4 @@
+mtcnn==1.0.0
+numpy==2.5.1
+opencv_contrib_python==5.0.0.93
+scikit_learn==1.9.0
