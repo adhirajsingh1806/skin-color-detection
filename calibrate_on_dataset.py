@@ -1,6 +1,6 @@
 """
 Usage:
-    python3 calibrate_on_dataset.py --root "path/to/mst-e_data" --out mst_calibration.json
+    python calibrate_on_dataset.py --root "path/to/mst-e_data" --out mst_calibration.json
 """
 
 import argparse
@@ -88,8 +88,6 @@ def run_dataset(csv_path: str):
 
 
 def per_lighting_breakdown(predicted, true, lighting, calibrator=None):
-    """Print exact-match and within-1-bin accuracy grouped by lighting
-    condition -- directly answers 'is this consistent across lighting?'"""
     import numpy as np
     predicted = np.array(predicted, dtype = float)
     true = np.array(true, dtype = float)
@@ -134,7 +132,7 @@ def main():
     predicted, true, lighting = run_dataset(args.csv)
     if len(predicted) < 20:
         raise RuntimeError(
-            f"Only {len(predicted)} usable (predicted, true) pairs -- "
+            f"Only {len(predicted)} usable (predicted, true) pairs: "
             "too few to fit and validate a calibration curve reliably. "
             "Check the 'skipped' reasons printed above."
         )
