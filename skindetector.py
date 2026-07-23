@@ -34,21 +34,43 @@ class SkinToneResult:
 
 class FaceDetector:
     #to ensure face detection is only initialized if MTCNN is available
-    def __init__(self):
+    def __init__(self, max_dimension: int = 1280):
         if not _HAS_MTCNN:
             raise ImportError(
                 "MTCNN is not installed. Please install it using 'pip install mtcnn tensorflow' to use face detection features."
             )
         self._detector = MTCNN()
-    
+        self.max_dimension = max_dimension
+
     def detect_faces(self, image: np.ndarray) -> List[FaceDetection]:
         #face detection using MTCNN
-        image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        h0,w0 = image.shape[:2]
+        longest = max(h0,w0)
+        scale = 1.0
+        detect_img = image
+        if longest > self.max_dimension:
+            scale = self.max_dimension/float(longest)
+            detect_img = cv2.resize(
+                image, (int(round(w0*scale)), int(round(h0*scale))),
+                interpolation = cv2.INTER_AREA,
+            )
+
+        image_rgb = cv2.cvtColor(detect_img, cv2.COLOR_BGR2RGB)
         raw = self._detector.detect_faces(image_rgb)
+
+        inv_scale = 1.0/scale
         faces = []
         for face in raw:
             x,y,w,h = face['box']
             x,y = max(0, x), max(0, y)  # Ensure coordinates are non-negative
+            if scale != 1.0:
+                x,y,w,h = (int(round(v*inv_scale)) for v in (x,y,w,h))
+                keypoints = {
+                    k: (int(round(px*inv_scale)), int(round(py*inv_scale)))
+                    for k, (px,py) in face["keypoints"].items()
+                }
+            else:
+                keypoints = face["keypoints"]
             faces.append(FaceDetection(
                 box=(x, y, w, h),
                 keypoints=face['keypoints'],
@@ -67,8 +89,9 @@ class FaceDetector:
 
 class IlluminantNormalizer:
     #color-constancy correction using Shades of Gray algorithm
-    def __init__(self, p: float = 6.0):
+    def __init__(self, p: float = 6.0, preserve_luminance: bool = True):
         self.p = p
+        self.preserve_luminance = preserve_luminance
 
     def correct(self, image: np.ndarray) -> np.ndarray:
         image = image.astype(np.float64)
@@ -79,16 +102,78 @@ class IlluminantNormalizer:
         avg_norm = np.mean(channel_norms)
         gains = avg_norm / channel_norms
 
+        if self.preserve_luminance:
+            geo_mean = np.exp(np.mean(np.log(gains)))
+            gains = gains/geo_mean
+
         corrected_image = image * gains.reshape(1,1,3)
         corrected = np.clip(corrected_image, 0, 255).astype(np.uint8)
         
         return corrected
     
+class ScleraWhiteBalancer:
+    #uses sclera of the eye as a white reference for chromatic-adaptation gain
+    def __init__(self, patch_frac: float = 0.35, top_percentile: float = 92.0):
+        self.patch_frac = patch_frac
+        self.top_percentile = top_percentile
+
+    def sample_eye_patch(self, image: np.ndarray, center, radius: int):
+        h,w = image.shape[:2]
+        cx,cy = int(center[0]), int(center[1])
+        r = max(3,radius)
+        x0, x1 = max(0,cx-r), min(w,cx+r)
+        y0, y1 = max(0,cy-r), min(h, cy+r)
+        if x1 <= x0 or y1 <= y0:
+            return None
+        return image[y0:y1, x0:x1].reshape(-1,3).astype(np.float64)
+    
+    def estimate_gains(self, image: np.ndarray, face: "FaceDetection"):
+        w,h = face.box[2], face.box[3]
+        radius = int(self.patch_frac * 0.13 * np.sqrt(w**2 + h**2))
+
+        pixels = []
+        for key in ("left_eye", "right_eye"):
+            if key in face.keypoints:
+                patch = self.sample_eye_patch(image, face.keypoints[key], radius)
+                if patch is not None:
+                    pixels.append(patch)
+        if not pixels:
+            return None
+        
+        all_pixels = np.concatenate(pixels, axis = 0)
+        brightness = all_pixels.mean(axis = 1)
+        thresh = np.percentile(brightness, self.top_percentile)
+        candidates = all_pixels[brightness >= thresh]
+
+        max_candidates = candidates.max(axis = 1)
+        min_candidates = candidates.min(axis = 1)
+        sat = (max_candidates - min_candidates)/np.clip(max_candidates, 1, None)
+
+        if len(candidates) < 5:
+            return None
+        
+        sclera_bgr = np.median(candidates, axis = 0)
+        sclera_bgr = np.clip(sclera_bgr, 1e-6, None)
+        target = np.mean(sclera_bgr) #neutral gray target = mean of 3 channels
+        gains = target/sclera_bgr
+        
+        return gains
+    
+    def correct(self, image:np.ndarray, face: "FaceDetection") -> np.ndarray:
+        gains = self.estimate_gains(image, face)
+        if gains is None:
+            return image #sclera signal is not enough, remains uncorrected
+        
+        img = image.astype(np.float64)*gains.reshape(1,1,3)
+        
+        return np.clip(img, 0, 255).astype(np.uint8)
+        
+    
 #SKIN REGION MASKING
 
 class SkinRegionExtractor:
     #extracts skin regions and cuts out eyes, mouth, hair, background, and clothing which may fall inside the box
-    def __init__(self, eye_radius_frac: float = 0.13, mouth_radius_frac: float = 0.15):
+    def __init__(self, eye_radius_frac: float = 0.13, mouth_radius_frac: float = 0.16):
         self.eye_radius_frac = eye_radius_frac
         self.mouth_radius_frac = mouth_radius_frac
     
@@ -200,11 +285,28 @@ class SkinToneClassifier:
 #End to end pipeline
 
 class SkinToneDetectionPipeline:
-    def __init__(self):
+    def __init__(self, correction: str = "sclera_then_grayworld"):
+        self.correction = correction
         self.face_detector = FaceDetector()
-        self.normalizer = IlluminantNormalizer(p = 6)
+        self.normalizer = IlluminantNormalizer(p = 6, preserve_luminance=True)
+        self.sclera_balancer = ScleraWhiteBalancer()
         self.mask_builder = SkinRegionExtractor()
-        self.classifier = SkinToneClassifier()
+        self.classifier = SkinToneClassifier(k_clusters = 3, metric="CIE2000")
+
+    def apply_correction(self, image:np.ndarray, face: FaceDetection)->np.ndarray:
+        if self.correction == "none":
+            return image
+        if self.correction == "grayworld":
+            return self.normalizer.correct(image)
+        if self.correction == "sclera":
+            return self.sclera_balancer.correct(image, face)
+        if self.correction == "sclera_then_grayworld":
+            sclera_gains = self.sclera_balancer.estimate_gains(image, face)
+            if sclera_gains is not None:
+                img = image.astype(np.float64)*sclera_gains.reshape(1,1,3)
+                return np.clip(img,0,255).astype(np.uint8)
+            return self.normalizer.correct(image)
+        raise ValueError(f"Unknown correction mode: {self.correction}")
 
     def run(self, image:np.ndarray) -> Optional[SkinToneResult]:
         faces = self.face_detector.detect_faces(image)
@@ -212,7 +314,7 @@ class SkinToneDetectionPipeline:
         if face is None:
             return None
         
-        corrected = self.normalizer.correct(image)
+        corrected = self.apply_correction(image, face)
         mask = self.mask_builder.build_mask(corrected, face)
         result = self.classifier.classify(corrected, mask)
         if result is not None:

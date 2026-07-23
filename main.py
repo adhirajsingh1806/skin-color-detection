@@ -3,6 +3,7 @@ import cv2
 import numpy as np
 
 from skindetector import SkinToneDetectionPipeline, mst_hex
+from calibratebias import BiasCalibrator
 
 def annotate(image: np.ndarray, result) -> np.ndarray:
     out = image.copy()
@@ -39,7 +40,14 @@ def main():
     args = parser.parse_args()
 
     pipeline = SkinToneDetectionPipeline()
+    cal = BiasCalibrator.load("mst_calibration.json")   # load ONCE, before the loop/branches
 
+    if args.image:
+        img = cv2.imread(args.image)
+        result = pipeline.run(img)                        # inference happens here
+        if result is not None:
+            corrected_index = cal.apply(result.mst_index)  # apply calibration right after
+            print(f"Raw MST: {result.mst_index}  ->  Calibrated MST: {corrected_index}")
     if args.image:
         img = cv2.imread(args.image)
         if img is None:
@@ -69,6 +77,8 @@ def main():
             if not ok:
                 break
             result = pipeline.run(frame)
+            if result is not None:
+                corrected_index = cal.apply(result.mst_index)
             out = annotate(frame, result)
             cv2.imshow("Skin Tone Detector", out)
             if cv2.waitKey(1) & 0xFF == ord("q"):

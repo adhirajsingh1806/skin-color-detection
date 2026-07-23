@@ -3,16 +3,16 @@ import cv2
 
 #Monk Scale hex values
 MST_HEX = {
-    "MST_01": "#f6ede4",
-    "MST_02": "#f3e7db",
-    "MST_03": "#f7ead0",
-    "MST_04": "#eadaba",
-    "MST_05": "#d7bd96",
-    "MST_06": "#a07e56",
-    "MST_07": "#825c43",
-    "MST_08": "#604134",
-    "MST_09": "#3a312a",
-    "MST_10": "#292420"
+    1: "#f6ede4",
+    2: "#f3e7db",
+    3: "#f7ead0",
+    4: "#eadaba",
+    5: "#d7bd96",
+    6: "#a07e56",
+    7: "#825c43",
+    8: "#604134",
+    9: "#3a312a",
+    10: "#292420"
 }
 
 def HexToBGR(hex_color: str) -> np.ndarray:
